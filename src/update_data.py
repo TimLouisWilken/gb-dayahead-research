@@ -123,6 +123,23 @@ def local_day(t_utc):
     return pd.DatetimeIndex(t_utc).tz_convert(TZ).tz_localize(None).normalize()
 
 
+def days_to_fetch(old, cutoff_utc, min_rows, refetch_days=14):
+    """Delivery days whose D-1 issue cutoff has passed and that are new or still incomplete.
+
+    A run before the cutoff (e.g. a GitHub fallback cron delayed past midnight) only sees an
+    earlier, partial issue. Such a day must not be stored as done: it is fetched again on later
+    runs as long as it has fewer than `min_rows` rows and lies within the last `refetch_days`."""
+    days = pd.date_range(START, TODAY + pd.Timedelta(days=1), freq="D")
+    now = pd.Timestamp.now(tz="UTC")
+    days = days[[cutoff_utc(d) <= now for d in days]]
+    if old is None:
+        return days
+    per_day = old.groupby(pd.to_datetime(old["delivery_day"])).size()
+    last = per_day.index.max()
+    incomplete = per_day.index[(per_day < min_rows) & (per_day.index > last - pd.Timedelta(days=refetch_days))]
+    return days[(days > last) | days.isin(incomplete)]
+
+
 # ------------------------------------------------------------------ transmission wind (WINDFOR)
 def update_windfor():
     """Elexon WINDFOR (NESO transmission-connected wind forecast), the issue published before
@@ -130,9 +147,7 @@ def update_windfor():
     from concurrent.futures import ThreadPoolExecutor
     path = RAW / "wind_forecast_windfor_d1_morning.csv"
     old = pd.read_csv(path, parse_dates=["target_utc", "publish_utc"]) if path.exists() else None
-    days = pd.date_range(START, TODAY + pd.Timedelta(days=1), freq="D")
-    if old is not None:
-        days = days[days > old["delivery_day"].max()]
+    days = days_to_fetch(old, lambda d: (d - pd.Timedelta(days=1) + ISSUE_CUTOFF).tz_localize("UTC"), 23)
     url = "https://data.elexon.co.uk/bmrs/api/v1/forecast/generation/wind/history"
 
     def fetch(d):
@@ -221,9 +236,7 @@ def update_ndf():
     from concurrent.futures import ThreadPoolExecutor
     path = RAW / "demand_forecast_ndf_d1.csv"
     old = pd.read_csv(path, parse_dates=["target_utc", "publish_utc"]) if path.exists() else None
-    days = pd.date_range(START, TODAY + pd.Timedelta(days=1), freq="D")
-    if old is not None:
-        days = days[days > pd.Timestamp(old["delivery_day"].max())]
+    days = days_to_fetch(old, lambda d: (d - pd.Timedelta(days=1) + NDF_CUTOFF_LOCAL).tz_localize(TZ).tz_convert("UTC"), 46)
     url = "https://data.elexon.co.uk/bmrs/api/v1/datasets/NDF"
 
     def fetch(d):
