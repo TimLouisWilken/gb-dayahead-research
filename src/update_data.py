@@ -123,20 +123,28 @@ def local_day(t_utc):
     return pd.DatetimeIndex(t_utc).tz_convert(TZ).tz_localize(None).normalize()
 
 
-def days_to_fetch(old, cutoff_utc, min_rows, refetch_days=14):
-    """Delivery days whose D-1 issue cutoff has passed and that are new or still incomplete.
+def days_to_fetch(old, ready_utc, min_rows, refetch_days=14, stale_utc=None):
+    """Delivery days whose D-1 issue is out (`ready_utc`) and that are new or still incomplete.
 
     A run before the cutoff (e.g. a GitHub fallback cron delayed past midnight) only sees an
     earlier, partial issue. Such a day must not be stored as done: it is fetched again on later
-    runs as long as it has fewer than `min_rows` rows and lies within the last `refetch_days`."""
+    runs as long as it has fewer than `min_rows` rows, or its latest issue predates `ready_utc`
+    (with `stale_utc`: its latest issue predates stale_utc(d), i.e. the D-1 issue was late and an
+    older one was stored), and it lies within the last `refetch_days`."""
     days = pd.date_range(START, TODAY + pd.Timedelta(days=1), freq="D")
     now = pd.Timestamp.now(tz="UTC")
-    days = days[[cutoff_utc(d) <= now for d in days]]
+    days = days[[ready_utc(d) <= now for d in days]]
     if old is None:
         return days
-    per_day = old.groupby(pd.to_datetime(old["delivery_day"])).size()
+    g = old.groupby(pd.to_datetime(old["delivery_day"]))
+    per_day = g.size()
     last = per_day.index.max()
-    incomplete = per_day.index[(per_day < min_rows) & (per_day.index > last - pd.Timedelta(days=refetch_days))]
+    bad = (per_day < min_rows).values
+    if stale_utc is not None:
+        pub = pd.to_datetime(g["publish_utc"].max(), utc=True)
+        bad |= np.array([p < stale_utc(d) for d, p in pub.items()])
+    recent = (per_day.index > last - pd.Timedelta(days=refetch_days))
+    incomplete = per_day.index[bad & recent]
     return days[(days > last) | days.isin(incomplete)]
 
 
@@ -229,6 +237,7 @@ def update_embedded():
 # local time, i.e. before both GB day-ahead gate closures (EPEX 09:20, N2EX 09:50 UK time).
 # Cutoff for this input: 09:00 UK local time on D-1.
 NDF_CUTOFF_LOCAL = pd.Timedelta(hours=9)
+NDF_ISSUE_LOCAL = pd.Timedelta(hours=8, minutes=45)   # D-1 morning issue (seen 08:45-08:51); run at 08:50
 
 
 def update_ndf():
@@ -236,7 +245,9 @@ def update_ndf():
     from concurrent.futures import ThreadPoolExecutor
     path = RAW / "demand_forecast_ndf_d1.csv"
     old = pd.read_csv(path, parse_dates=["target_utc", "publish_utc"]) if path.exists() else None
-    days = days_to_fetch(old, lambda d: (d - pd.Timedelta(days=1) + NDF_CUTOFF_LOCAL).tz_localize(TZ).tz_convert("UTC"), 46)
+    d1 = lambda d, h: (d - pd.Timedelta(days=1) + h).tz_localize(TZ).tz_convert("UTC")
+    days = days_to_fetch(old, lambda d: d1(d, NDF_ISSUE_LOCAL), 46,
+                         stale_utc=lambda d: d1(d, pd.Timedelta(hours=8)))     # morning issue missing
     url = "https://data.elexon.co.uk/bmrs/api/v1/datasets/NDF"
 
     def fetch(d):
