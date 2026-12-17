@@ -142,7 +142,7 @@ def days_to_fetch(old, ready_utc, min_rows, refetch_days=14, stale_utc=None):
     bad = (per_day < min_rows).values
     if stale_utc is not None:
         pub = pd.to_datetime(g["publish_utc"].max(), utc=True)
-        bad |= np.array([p < stale_utc(d) for d, p in pub.items()])
+        bad = bad | np.array([p < stale_utc(d) for d, p in pub.items()])
     recent = (per_day.index > last - pd.Timedelta(days=refetch_days))
     incomplete = per_day.index[bad & recent]
     return days[(days > last) | days.isin(incomplete)]
